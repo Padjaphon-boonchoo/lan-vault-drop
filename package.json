@@ -1,0 +1,20 @@
+{
+  "name": "lan-vault-drop",
+  "version": "0.1.0",
+  "description": "Zero-dependency E2EE LAN file & clipboard transfer over custom RFC 6455 WebSocket relay with ECDH P-256, HKDF, and AES-256-GCM",
+  "type": "module",
+  "main": "src/server.js",
+  "bin": {
+    "lan-vault-drop": "src/cli.js"
+  },
+  "scripts": {
+    "start": "node src/cli.js serve",
+    "test": "node --test tests/*.test.js",
+    "lint": "node --check src/ws.js src/server.js src/crypto.js src/client.js src/cli.js public/app.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "author": "Padjaphon Boonchoo",
+  "license": "MIT"
+}

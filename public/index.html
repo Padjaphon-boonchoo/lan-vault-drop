@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LAN Vault Drop - E2EE File & Clipboard</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <div>
+          <h1>LAN Vault Drop</h1>
+          <p class="subtitle">Zero-Cloud End-to-End Encrypted Transfer (ECDH P-256 + HKDF + AES-256-GCM)</p>
+        </div>
+        <span id="statusBadge" class="badge badge-idle">Disconnected</span>
+      </header>
+
+      <section class="card">
+        <h2>1. Pair Room</h2>
+        <div class="row">
+          <input id="roomInput" type="text" maxlength="24" placeholder="Room code (e.g. A1B2C3)" />
+          <button id="randomRoomBtn" class="btn btn-secondary" type="button">New Code</button>
+          <button id="connectBtn" class="btn btn-primary" type="button">Join Vault Room</button>
+        </div>
+        <div id="sasBox" class="sas-box hidden">
+          <span>Safety Fingerprint (Verify on both devices):</span>
+          <strong id="sasValue">----</strong>
+        </div>
+      </section>
+
+      <section class="grid">
+        <div class="card">
+          <h2>2. Send Encrypted File</h2>
+          <label class="dropzone" for="fileInput">
+            <span>Select or drop file (64 KiB encrypted chunks + SHA-256)</span>
+            <input id="fileInput" type="file" />
+          </label>
+          <div id="progressText" class="muted">Idle</div>
+          <progress id="progressBar" value="0" max="100"></progress>
+        </div>
+
+        <div class="card">
+          <h2>3. Encrypted Clipboard Sync</h2>
+          <textarea id="clipInput" rows="4" placeholder="Paste text, URL, or snippet to send E2EE..."></textarea>
+          <button id="sendClipBtn" class="btn btn-primary" type="button" disabled>Send Encrypted Snippet</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>4. Received Items</h2>
+        <ul id="receivedList" class="received-list"></ul>
+      </section>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
