@@ -16,6 +16,16 @@
         <span id="statusBadge" class="badge badge-idle">Disconnected</span>
       </header>
 
+      <section id="insecureBox" class="card insecure-box hidden" role="alert">
+        <h2>Secure connection required</h2>
+        <p id="insecureText">
+          This browser does not expose Web Crypto (<code>crypto.subtle</code>) on this page because it was not
+          loaded over HTTPS. Browsers only allow it on <code>https://</code> or <code>http://localhost</code>.
+          Restart the relay with <code>--cert</code>/<code>--key</code> and open the <code>https://</code> LAN URL
+          instead (see README).
+        </p>
+      </section>
+
       <section class="card">
         <h2>1. Pair Room</h2>
         <div class="row">
@@ -24,8 +34,12 @@
           <button id="connectBtn" class="btn btn-primary" type="button">Join Vault Room</button>
         </div>
         <div id="sasBox" class="sas-box hidden">
-          <span>Safety Fingerprint (Verify on both devices):</span>
+          <span>Safety Code &mdash; compare on both devices before sending:</span>
           <strong id="sasValue">----</strong>
+          <span class="sas-actions">
+            <button id="sasConfirmBtn" class="btn btn-primary" type="button">Codes match</button>
+            <button id="sasRejectBtn" class="btn btn-secondary" type="button">Different</button>
+          </span>
         </div>
       </section>
 
@@ -34,7 +48,7 @@
           <h2>2. Send Encrypted File</h2>
           <label class="dropzone" for="fileInput">
             <span>Select or drop file (64 KiB encrypted chunks + SHA-256)</span>
-            <input id="fileInput" type="file" />
+            <input id="fileInput" type="file" disabled />
           </label>
           <div id="progressText" class="muted">Idle</div>
           <progress id="progressBar" value="0" max="100"></progress>

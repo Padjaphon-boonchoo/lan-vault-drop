@@ -139,6 +139,16 @@ textarea {
   align-items: center;
 }
 
+.sas-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.insecure-box {
+  border: 1px solid var(--warn);
+  background: rgba(245, 158, 11, 0.12);
+}
+
 .hidden {
   display: none;
 }
