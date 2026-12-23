@@ -63,18 +63,42 @@ test('ECDH + HKDF derives matching SAS and AES-GCM rejects tampered envelopes', 
   assert.equal(aliceSession.sasFingerprint, bobSession.sasFingerprint);
 
   const inner = encodeControlMessage({ type: 'clipboard', text: 'super-secret-pin-9942' });
-  const encrypted = await encryptEnvelope(aliceSession.aesKey, 1, inner);
-  const decrypted = await decryptEnvelope(bobSession.aesKey, encrypted);
+  const encrypted = await encryptEnvelope(aliceSession.sendKey, 1, inner);
+  const decrypted = await decryptEnvelope(bobSession.recvKey, encrypted);
   assert.equal(decrypted.seq, 1);
   assert.equal(decodeInnerPayload(decrypted.plaintext).message.text, 'super-secret-pin-9942');
 
   // Flip 1 ciphertext byte -> AES-GCM authentication tag must reject
   const tampered = new Uint8Array(encrypted);
   tampered[tampered.length - 1] ^= 0xff;
-  await assert.rejects(() => decryptEnvelope(bobSession.aesKey, tampered));
+  await assert.rejects(() => decryptEnvelope(bobSession.recvKey, tampered));
 
   // Mutate AAD sequence byte -> authentication tag must reject
   const replaySeq = new Uint8Array(encrypted);
   replaySeq[3] += 1;
-  await assert.rejects(() => decryptEnvelope(bobSession.aesKey, replaySeq));
+  await assert.rejects(() => decryptEnvelope(bobSession.recvKey, replaySeq));
+});
+
+test('session keys are direction-specific and bound to the key pair epoch', async () => {
+  const alice = await generateECDHKeyPair();
+  const bob = await generateECDHKeyPair();
+  const a = await deriveSessionKeys(alice.privateKey, alice.publicKeyB64, bob.publicKeyB64, 'ROOM99');
+  const b = await deriveSessionKeys(bob.privateKey, bob.publicKeyB64, alice.publicKeyB64, 'ROOM99');
+  assert.equal(a.sessionId, b.sessionId);
+
+  const env = await encryptEnvelope(a.sendKey, 1, encodeControlMessage({ type: 'clipboard', text: 'x' }));
+  // Reflection: Alice must not accept her own envelope bounced back by the relay
+  await assert.rejects(() => decryptEnvelope(a.recvKey, env));
+
+  // New epoch (Alice reconnects with a fresh key pair): old envelopes no longer decrypt
+  const alice2 = await generateECDHKeyPair();
+  const b2 = await deriveSessionKeys(bob.privateKey, bob.publicKeyB64, alice2.publicKeyB64, 'ROOM99');
+  assert.notEqual(b2.sessionId, b.sessionId);
+  await assert.rejects(() => decryptEnvelope(b2.recvKey, env));
+
+  // Peer announcing our own public key is refused outright
+  await assert.rejects(
+    () => deriveSessionKeys(alice.privateKey, alice.publicKeyB64, alice.publicKeyB64, 'ROOM99'),
+    /reflection/
+  );
 });

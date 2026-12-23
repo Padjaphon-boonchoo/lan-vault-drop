@@ -65,13 +65,24 @@ export async function generateECDHKeyPair() {
 }
 
 /**
- * Derive AES-256-GCM session key and deterministic 12-char SAS safety fingerprint.
+ * Derive direction-specific AES-256-GCM session keys and a 12-char SAS safety fingerprint.
+ *
+ * Both public keys (the session "epoch") are bound into the HKDF info string, and
+ * each direction gets its own key. Consequences:
+ *  - envelopes from an earlier pairing (different key pair) never decrypt in a new session;
+ *  - a relay cannot reflect a peer's own envelopes back at it (wrong direction key);
+ *  - sequence numbers can safely restart at 1 for every new session.
+ *
  * @param {CryptoKey} privateKey
  * @param {string} localPublicKeyB64
  * @param {string} peerPublicKeyB64
  * @param {string} roomCode
+ * @returns {Promise<{ sendKey: CryptoKey, recvKey: CryptoKey, sasFingerprint: string, sessionId: string }>}
  */
 export async function deriveSessionKeys(privateKey, localPublicKeyB64, peerPublicKeyB64, roomCode) {
+  if (localPublicKeyB64 === peerPublicKeyB64) {
+    throw new Error('Peer public key equals our own public key (reflection attempt)');
+  }
   const peerSpki = fromBase64(peerPublicKeyB64);
   const peerPublicKey = await globalThis.crypto.subtle.importKey(
     'spki',
@@ -93,21 +104,27 @@ export async function deriveSessionKeys(privateKey, localPublicKeyB64, peerPubli
   ]);
 
   const salt = textEncoder.encode(`lan-vault-drop:${roomCode}`);
-  const aesKey = await globalThis.crypto.subtle.deriveKey(
-    {
-      name: 'HKDF',
-      hash: 'SHA-256',
-      salt,
-      info: textEncoder.encode('aes-256-gcm-session'),
-    },
-    hkdfBase,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
+  // Sort public keys lexically so both peers agree on the transcript and directions
+  const [lowKey, highKey] = [localPublicKeyB64, peerPublicKeyB64].sort();
+  const orderedKeys = `${lowKey}|${highKey}`;
+  const localIsLow = localPublicKeyB64 === lowKey;
 
-  // Sort public keys lexically so both peers compute the exact same Safety Code
-  const orderedKeys = [localPublicKeyB64, peerPublicKeyB64].sort().join('|');
+  const deriveDirectionKey = (direction) =>
+    globalThis.crypto.subtle.deriveKey(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt,
+        info: textEncoder.encode(`aes-256-gcm:${direction}:${orderedKeys}`),
+      },
+      hkdfBase,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+  const lowToHigh = await deriveDirectionKey('low->high');
+  const highToLow = await deriveDirectionKey('high->low');
+
   const sasRaw = await globalThis.crypto.subtle.deriveBits(
     {
       name: 'HKDF',
@@ -122,8 +139,25 @@ export async function deriveSessionKeys(privateKey, localPublicKeyB64, peerPubli
     .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
     .join('');
   const sasFingerprint = `${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}`;
+  const sessionId = (await sha256Hex(textEncoder.encode(orderedKeys))).slice(0, 16);
 
-  return { aesKey, sasFingerprint };
+  return {
+    sendKey: localIsLow ? lowToHigh : highToLow,
+    recvKey: localIsLow ? highToLow : lowToHigh,
+    sasFingerprint,
+    sessionId,
+  };
+}
+
+/**
+ * Normalize a user-typed safety code (case/whitespace/dash-insensitive).
+ * @param {string} code
+ * @returns {string}
+ */
+export function normalizeSas(code) {
+  return String(code || '')
+    .toUpperCase()
+    .replace(/[^0-9A-F]/g, '');
 }
 
 /**

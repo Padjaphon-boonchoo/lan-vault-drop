@@ -29,6 +29,11 @@ test('E2EE multi-chunk file & clipboard transfer over live relay with zero plain
     const [p1, p2] = await Promise.all([senderPaired, receiverPaired]);
     assert.equal(p1.sasFingerprint, p2.sasFingerprint);
 
+    // Sending is refused until the Safety Code has been compared and confirmed
+    await assert.rejects(() => sender.sendClipboard('too early'), /Safety Code not confirmed/);
+    assert.throws(() => sender.confirmSas('0000-0000-0000'), /mismatch/);
+    sender.confirmSas(p2.sasFingerprint);
+
     // 1. Test encrypted clipboard sync
     const clipSecret = 'TOP_SECRET_CLIPBOARD_TOKEN_XYZ123';
     const clipPromise = new Promise((r) => receiver.once('clipboard', r));
