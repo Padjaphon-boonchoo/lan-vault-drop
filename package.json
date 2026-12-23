@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node src/cli.js serve",
     "test": "node --test tests/*.test.js",
-    "lint": "node --check src/ws.js src/server.js src/crypto.js src/client.js src/cli.js public/app.js"
+    "lint": "node scripts/check-syntax.js"
   },
   "engines": {
     "node": ">=22.0.0"
