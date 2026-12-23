@@ -178,6 +178,12 @@ export class WebSocketConnection extends EventEmitter {
 
     this.socket.on('data', (chunk) => this._onData(chunk));
     this.socket.on('close', () => this._markClosed());
+    // Peer half-closed (FIN without a WebSocket close frame): finish our side too,
+    // otherwise the upgraded socket lingers half-open forever.
+    this.socket.on('end', () => {
+      this.socket.end();
+      this._markClosed();
+    });
     this.socket.on('error', (err) => {
       this._emitError(err);
       this._markClosed();

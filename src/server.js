@@ -5,6 +5,7 @@
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,14 +41,58 @@ export function getLanAddresses() {
 }
 
 /**
- * Create the LAN Vault Drop HTTP + WebSocket relay server.
- * Server inspects ONLY room IDs and never sees plaintext files or ECDH private keys.
+ * Decide whether a WebSocket upgrade is allowed based on its Origin header.
+ * Browsers always send Origin; it must match the Host the page was served from
+ * (blocks cross-site pages from silently joining rooms). Non-browser clients
+ * (the Node CLI) send no Origin and are allowed.
+ * @param {import('node:http').IncomingHttpHeaders} headers
+ * @returns {boolean}
  */
-export function createRelayServer({ publicDir = PUBLIC_DIR, onRelayFrame = null } = {}) {
+export function isAllowedOrigin(headers) {
+  const origin = headers.origin;
+  if (origin === undefined) return true;
+  const host = String(headers.host || '').toLowerCase();
+  if (!host) return false;
+  try {
+    const parsed = new URL(String(origin));
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return parsed.host.toLowerCase() === host;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Parse a text signaling frame. Returns null for anything that is not a plain
+ * JSON object (e.g. ``null``, numbers, strings, arrays, invalid JSON).
+ * @param {string} data
+ * @returns {Record<string, unknown> | null}
+ */
+export function parseSignal(data) {
+  let msg;
+  try {
+    msg = JSON.parse(data);
+  } catch {
+    return null;
+  }
+  if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) return null;
+  return msg;
+}
+
+/**
+ * Create the LAN Vault Drop HTTP(S) + WebSocket relay server.
+ * Server inspects ONLY room IDs and never sees plaintext files or ECDH private keys.
+ *
+ * Pass ``tls: { cert, key }`` (PEM strings/Buffers) to serve over HTTPS/WSS.
+ * Browsers only expose ``crypto.subtle`` in a secure context, so HTTPS is
+ * required for any browser that is not on localhost (e.g. a phone on the LAN).
+ */
+export function createRelayServer({ publicDir = PUBLIC_DIR, onRelayFrame = null, tls = null } = {}) {
   /** @type {Map<string, Set<{ id: string, ws: import('./ws.js').WebSocketConnection, publicKey: string | null }>>} */
   const rooms = new Map();
+  const scheme = tls ? 'https' : 'http';
 
-  const server = http.createServer(async (req, res) => {
+  const handler = async (req, res) => {
     const reqUrl = new URL(req.url || '/', 'http://localhost');
 
     if (req.method === 'GET' && reqUrl.pathname === '/health') {
@@ -59,7 +104,7 @@ export function createRelayServer({ publicDir = PUBLIC_DIR, onRelayFrame = null 
         JSON.stringify({
           status: 'ok',
           activeRooms: rooms.size,
-          lanUrls: lanIps.map((ip) => `http://${ip}:${port}`),
+          lanUrls: lanIps.map((ip) => `${scheme}://${ip}:${port}`),
         })
       );
       return;
@@ -72,10 +117,14 @@ export function createRelayServer({ publicDir = PUBLIC_DIR, onRelayFrame = null 
     }
 
     if (req.method === 'GET' && reqUrl.pathname === '/shared/crypto.js') {
-      const cryptoPath = path.resolve(__dirname, 'crypto.js');
-      const data = await readFile(cryptoPath);
-      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-      res.end(data);
+      try {
+        const data = await readFile(path.resolve(__dirname, 'crypto.js'));
+        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+        res.end(data);
+      } catch {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Internal Server Error');
+      }
       return;
     }
 
@@ -96,11 +145,21 @@ export function createRelayServer({ publicDir = PUBLIC_DIR, onRelayFrame = null 
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Not Found');
     }
-  });
+  };
+
+  const server = tls
+    ? https.createServer({ cert: tls.cert, key: tls.key }, handler)
+    : http.createServer(handler);
 
   server.on('upgrade', (req, socket, head) => {
+    socket.on('error', () => {});
     const reqUrl = new URL(req.url || '/', 'http://localhost');
     if (reqUrl.pathname !== '/ws') {
+      socket.destroy();
+      return;
+    }
+    if (!isAllowedOrigin(req.headers)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       socket.destroy();
       return;
     }
@@ -128,7 +187,9 @@ export function createRelayServer({ publicDir = PUBLIC_DIR, onRelayFrame = null 
       peerRecord = null;
     };
 
-    ws.on('message', ({ isBinary, data }) => {
+    const sendError = (detail) => ws.sendText(JSON.stringify({ type: 'error', detail }));
+
+    const handleMessage = ({ isBinary, data }) => {
       if (onRelayFrame) {
         onRelayFrame({ isBinary, data, room: currentRoom });
       }
@@ -145,11 +206,9 @@ export function createRelayServer({ publicDir = PUBLIC_DIR, onRelayFrame = null 
         return;
       }
 
-      let msg;
-      try {
-        msg = JSON.parse(data);
-      } catch {
-        ws.sendText(JSON.stringify({ type: 'error', detail: 'Invalid JSON signaling message' }));
+      const msg = parseSignal(data);
+      if (!msg) {
+        sendError('Invalid signaling message: expected a JSON object');
         return;
       }
 
@@ -201,6 +260,10 @@ export function createRelayServer({ publicDir = PUBLIC_DIR, onRelayFrame = null 
 
       if (msg.type === 'pubkey' && currentRoom && peerRecord) {
         const pub = String(msg.publicKey || '');
+        if (!pub || pub.length > 512 || !/^[A-Za-z0-9+/=]+$/.test(pub)) {
+          sendError('Invalid public key');
+          return;
+        }
         peerRecord.publicKey = pub;
         const members = rooms.get(currentRoom);
         if (!members) return;
@@ -209,6 +272,15 @@ export function createRelayServer({ publicDir = PUBLIC_DIR, onRelayFrame = null 
             other.ws.sendText(JSON.stringify({ type: 'peer_pubkey', peerId, publicKey: pub }));
           }
         }
+      }
+    };
+
+    ws.on('message', (frame) => {
+      // One misbehaving client must never be able to crash the shared relay.
+      try {
+        handleMessage(frame);
+      } catch {
+        sendError('Internal relay error');
       }
     });
 

@@ -94,3 +94,14 @@ test('a throwing message listener does not escape and no error listener is requi
   assert.doesNotThrow(() => socket.emit('data', frame(OPCODE.TEXT, Buffer.from('x'))));
   assert.equal(ws.closed, true);
 });
+
+test('peer FIN without a close frame ends our side instead of lingering half-open', () => {
+  const socket = new FakeSocket();
+  const ws = new WebSocketConnection(socket);
+  let closed = 0;
+  ws.on('close', () => (closed += 1));
+  socket.emit('end');
+  assert.equal(socket.ended, true);
+  assert.equal(ws.closed, true);
+  assert.equal(closed, 1);
+});
