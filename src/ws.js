@@ -6,7 +6,8 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-export const MAX_FRAME_BYTES = 16 * 1024 * 1024; // 16 MiB DoS cap
+export const MAX_FRAME_BYTES = 16 * 1024 * 1024; // 16 MiB DoS cap (single frame)
+export const MAX_MESSAGE_BYTES = 16 * 1024 * 1024; // 16 MiB DoS cap (reassembled fragmented message)
 
 export const OPCODE = {
   CONTINUATION: 0x0,
@@ -119,30 +120,82 @@ export function decodeFrames(buffer) {
 }
 
 /**
+ * Return how many contiguous bytes are needed before the frame at the start of
+ * ``buffer`` can be fully decoded. Returns the header size when the header is
+ * still incomplete, otherwise the full frame size.
+ * @param {Buffer} buffer
+ * @returns {number}
+ */
+export function bytesNeededForNextFrame(buffer) {
+  if (buffer.length < 2) return 2;
+  const b1 = buffer[1];
+  const masked = (b1 & 0x80) !== 0;
+  let payloadLen = b1 & 0x7f;
+  let headerLen = 2;
+  if (payloadLen === 126) {
+    if (buffer.length < 4) return 4;
+    payloadLen = buffer.readUInt16BE(2);
+    headerLen = 4;
+  } else if (payloadLen === 127) {
+    if (buffer.length < 10) return 10;
+    const bigLen = buffer.readBigUInt64BE(2);
+    if (bigLen > BigInt(MAX_FRAME_BYTES)) {
+      throw new RangeError(`WebSocket frame exceeds ${MAX_FRAME_BYTES} bytes`);
+    }
+    payloadLen = Number(bigLen);
+    headerLen = 10;
+  }
+  if (payloadLen > MAX_FRAME_BYTES) {
+    throw new RangeError(`WebSocket frame exceeds ${MAX_FRAME_BYTES} bytes`);
+  }
+  return headerLen + (masked ? 4 : 0) + payloadLen;
+}
+
+/**
  * Stateful WebSocket connection handling fragmentation and control frames.
+ *
+ * Incoming TCP chunks are kept in a list and only concatenated once a complete
+ * frame is available, so a large frame arriving in many small chunks costs
+ * O(n) instead of O(n^2) copying.
  */
 export class WebSocketConnection extends EventEmitter {
   /**
    * @param {import('node:net').Socket} socket
    * @param {Buffer} [head]
+   * @param {{ maxMessageBytes?: number }} [options]
    */
-  constructor(socket, head = Buffer.alloc(0)) {
+  constructor(socket, head = Buffer.alloc(0), { maxMessageBytes = MAX_MESSAGE_BYTES } = {}) {
     super();
     this.socket = socket;
     this.closed = false;
-    this._buffer = head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+    this.maxMessageBytes = maxMessageBytes;
+    this._chunks = [];
+    this._bufferedBytes = 0;
+    this._needBytes = 2;
     this._fragOpcode = null;
     this._fragChunks = [];
+    this._fragBytes = 0;
 
     this.socket.on('data', (chunk) => this._onData(chunk));
     this.socket.on('close', () => this._markClosed());
     this.socket.on('error', (err) => {
-      this.emit('error', err);
+      this._emitError(err);
       this._markClosed();
     });
 
-    if (this._buffer.length > 0) {
-      this._processBuffer();
+    if (head && head.length > 0) {
+      this._onData(Buffer.from(head));
+    }
+  }
+
+  /**
+   * Emit 'error' only when someone listens; an unhandled 'error' event would
+   * otherwise throw and take down the whole process.
+   * @param {Error} err
+   */
+  _emitError(err) {
+    if (this.listenerCount('error') > 0) {
+      this.emit('error', err);
     }
   }
 
@@ -153,22 +206,37 @@ export class WebSocketConnection extends EventEmitter {
   }
 
   _onData(chunk) {
-    this._buffer = Buffer.concat([this._buffer, chunk]);
+    if (this.closed) return;
+    this._chunks.push(chunk);
+    this._bufferedBytes += chunk.length;
+    if (this._bufferedBytes < this._needBytes) return;
     this._processBuffer();
   }
 
   _processBuffer() {
+    const buffer =
+      this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks, this._bufferedBytes);
     let decoded;
+    let needBytes;
     try {
-      decoded = decodeFrames(this._buffer);
+      decoded = decodeFrames(buffer);
+      needBytes = bytesNeededForNextFrame(decoded.remaining);
     } catch (err) {
+      this._chunks = [];
+      this._bufferedBytes = 0;
       this.close(1009, 'Frame too large');
-      this.emit('error', err);
+      this._emitError(err);
       return;
     }
 
-    this._buffer = decoded.remaining;
+    // Copy the (small) leftover so we do not pin the large concatenated buffer.
+    const rest = decoded.remaining.length > 0 ? Buffer.from(decoded.remaining) : null;
+    this._chunks = rest ? [rest] : [];
+    this._bufferedBytes = rest ? rest.length : 0;
+    this._needBytes = needBytes;
+
     for (const frame of decoded.frames) {
+      if (this.closed) return;
       if (frame.opcode === OPCODE.CLOSE) {
         if (!this.closed && this.socket.writable) {
           this.socket.write(encodeFrame(OPCODE.CLOSE, frame.payload.subarray(0, 2)));
@@ -191,12 +259,13 @@ export class WebSocketConnection extends EventEmitter {
 
       if (frame.opcode === OPCODE.CONTINUATION) {
         if (this._fragOpcode === null) continue;
-        this._fragChunks.push(frame.payload);
+        if (!this._appendFragment(frame.payload)) return;
         if (frame.fin) {
-          const full = Buffer.concat(this._fragChunks);
+          const full = Buffer.concat(this._fragChunks, this._fragBytes);
           const op = this._fragOpcode;
           this._fragOpcode = null;
           this._fragChunks = [];
+          this._fragBytes = 0;
           this._dispatchMessage(op, full);
         }
         continue;
@@ -204,18 +273,46 @@ export class WebSocketConnection extends EventEmitter {
 
       if (!frame.fin) {
         this._fragOpcode = frame.opcode;
-        this._fragChunks = [frame.payload];
+        this._fragChunks = [];
+        this._fragBytes = 0;
+        if (!this._appendFragment(frame.payload)) return;
       } else {
         this._dispatchMessage(frame.opcode, frame.payload);
       }
     }
   }
 
+  /**
+   * Track a fragment and enforce the total reassembled message cap.
+   * @param {Buffer} payload
+   * @returns {boolean} false when the connection was closed for exceeding the cap
+   */
+  _appendFragment(payload) {
+    if (this._fragBytes + payload.length > this.maxMessageBytes) {
+      this._fragOpcode = null;
+      this._fragChunks = [];
+      this._fragBytes = 0;
+      this.close(1009, 'Message too large');
+      this._emitError(new RangeError(`WebSocket message exceeds ${this.maxMessageBytes} bytes`));
+      return false;
+    }
+    this._fragChunks.push(payload);
+    this._fragBytes += payload.length;
+    return true;
+  }
+
   _dispatchMessage(opcode, payload) {
-    if (opcode === OPCODE.TEXT) {
-      this.emit('message', { isBinary: false, data: payload.toString('utf8') });
-    } else if (opcode === OPCODE.BINARY) {
-      this.emit('message', { isBinary: true, data: payload });
+    // A throwing 'message' listener must never escape into the socket 'data'
+    // handler, where it would become an uncaught exception and kill the process.
+    try {
+      if (opcode === OPCODE.TEXT) {
+        this.emit('message', { isBinary: false, data: payload.toString('utf8') });
+      } else if (opcode === OPCODE.BINARY) {
+        this.emit('message', { isBinary: true, data: payload });
+      }
+    } catch (err) {
+      this.close(1011, 'Internal error');
+      this._emitError(err);
     }
   }
 
